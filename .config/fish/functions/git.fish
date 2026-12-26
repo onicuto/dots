@@ -23,11 +23,11 @@ function git --wraps git --description "Git wrapper with AI commit assistance vi
         return $status
     end
 
-    # Check if a commit message flag is already provided (-m, -F, --message, --file, etc.)
+    # Check if a commit message flag is already provided (-m, -F, --message, --file, --fixup, --squash, etc.)
     set -l has_msg_flag 0
     for arg in $argv[2..-1]
         switch $arg
-            case "-m" "-m*" "-F" "-F*" "--message" "--message=*" "--file" "--file=*"
+            case "-m" "-m*" "-F" "-F*" "--message" "--message=*" "--file" "--file=*" "--fixup*" "--squash*"
                 set has_msg_flag 1
                 break
             case "-*m*"
@@ -57,13 +57,13 @@ function git --wraps git --description "Git wrapper with AI commit assistance vi
     if test $is_amend -eq 0
         if test $is_all -eq 1
             if command git diff --quiet 2>/dev/null; and command git diff --cached --quiet 2>/dev/null
-                command git $argv
-                return $status
+                echo (set_color red)"No changes found to commit."(set_color normal)
+                return 1
             end
         else
             if command git diff --cached --quiet 2>/dev/null
-                command git $argv
-                return $status
+                echo (set_color red)"No changes staged to commit. Use 'git add <file>...' before committing (or pass -a)."(set_color normal)
+                return 1
             end
         end
     end
@@ -89,14 +89,13 @@ function git --wraps git --description "Git wrapper with AI commit assistance vi
         echo (set_color cyan --bold)"Generating commit message with agy..."(set_color normal)
 
         set -l prompt "You are an expert Git commit assistant.
-Generate a strictly single-line, short Conventional Commit message for the following git diff in English.
-Format: <type>(<optional-scope>): <short imperative description>
-Common types: feat, fix, docs, style, refactor, perf, test, build, ci, chore.
+Generate a strictly single-line, clear commit message for the following git diff in English.
 
 Rules:
-1. Output ONLY a single short line. Absolutely no body, no bullet points, no extra lines.
-2. Keep it very short and concise (under 60 characters).
-3. Do NOT use emojis, symbols, quotes, or markdown blocks.
+1. Output ONLY a single short line (under 72 characters, ideally ~50). Absolutely no body, no bullet points, no extra lines.
+2. Do NOT use Conventional Commits prefixes (do NOT write 'feat:', 'fix:', 'chore:', 'refactor:', 'docs:', etc.). Start directly with a capitalized imperative verb (e.g. 'Add feature', 'Fix crash', 'Update config', 'Refactor database').
+3. Do NOT use emojis, quotes, or markdown backticks/blocks.
+4. Be direct, clear, and concise.
 
 Recent commits for reference:
 $recent_commits
@@ -107,19 +106,41 @@ $diff_stat
 Git diff:
 $diff_body"
 
-        set -l raw_msg (agy --effort low -p "$prompt" 2>/dev/null | string collect)
+        set -l err_file (mktemp -t agy_err.XXXXXX)
+        set -l raw_msg (agy --effort low -p "$prompt" 2>"$err_file" | string collect)
         set -l agy_status $status
+        set -l agy_err (cat "$err_file" 2>/dev/null | string trim)
+        rm -f "$err_file"
 
         if test $agy_status -ne 0; or test -z "$raw_msg"
-            echo (set_color red)"Failed to generate message with agy. Falling back to regular git commit."(set_color normal)
-            command git $argv
-            return $status
+            echo (set_color red --bold)"Error: agy failed to generate commit message."(set_color normal)
+            if test -n "$agy_err"
+                echo (set_color red)"$agy_err"(set_color normal)
+            end
+            echo ""
+            set -l fallback_choice
+            read -P (printf "%sOpen standard git commit editor? [y/N]: %s" (set_color yellow) (set_color normal)) fallback_choice
+            if test (string lower -- (string trim -- "$fallback_choice")) = "y"
+                command git $argv
+                return $status
+            else
+                echo (set_color red)"Commit aborted."(set_color normal)
+                return 1
+            end
         end
 
         # Take strictly the first non-empty line without code fences
         set -l commit_msg (printf "%s\n" $raw_msg | string match -rv '^```' | string match -rv '^\s*$' | head -n 1 | string trim)
         # Strip enclosing quotes if present
         set commit_msg (string replace -r '^["\'](.*)["\']$' '$1' -- "$commit_msg")
+        # Strip conventional commits prefix if present (e.g. feat:, fix(scope):, etc.)
+        set commit_msg (string replace -r '^(?i)(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?:\s*' '' -- "$commit_msg")
+        # Capitalize the first letter
+        if test -n "$commit_msg"
+            set -l first (string upper (string sub -s 1 -l 1 "$commit_msg"))
+            set -l rest (string sub -s 2 "$commit_msg")
+            set commit_msg "$first$rest"
+        end
 
         echo ""
         echo (set_color green --bold)"Proposed commit message:"(set_color normal)
@@ -145,24 +166,9 @@ $diff_body"
                 return $status
 
             case "e" "edit"
-                set -l tmp_file (mktemp -t git_commit_msg.XXXXXX)
-                printf "%s\n" "$commit_msg" > "$tmp_file"
-                set -l editor $EDITOR
-                if test -z "$editor"
-                    set editor nvim
-                end
-                eval "$editor \"$tmp_file\""
-
-                if test ! -s "$tmp_file"
-                    echo (set_color red)"Aborting commit due to empty message."(set_color normal)
-                    rm -f "$tmp_file"
-                    return 1
-                end
-
-                command git commit $commit_args -F "$tmp_file"
-                set -l commit_status $status
-                rm -f "$tmp_file"
-                return $commit_status
+                # Open standard git editor with pre-filled message
+                command git commit $commit_args -e -m "$commit_msg"
+                return $status
 
             case "r" "retry"
                 echo (set_color magenta)"Regenerating commit message..."(set_color normal)

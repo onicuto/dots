@@ -1,0 +1,12 @@
+[Unit]
+Description=Clean Discord Game Activity RPC Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/onicuto/.local/bin/game-discord-rpc
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

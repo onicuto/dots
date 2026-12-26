@@ -1,0 +1,20 @@
+# music-discord-rpc configuration file for Apple Music (Chromium PWA)
+
+interval: 5
+
+small_image: playPause
+
+# Force Apple Music naming
+force_player_id: "music"
+force_player_name: "Apple Music"
+
+disable_mpris_art_url: false
+
+# Track Chromium Apple Music
+allowlist:
+  - "Chromium"
+
+hide_album_name: false
+only_when_playing: true
+disable_musicbrainz_cover: false
+disable_cache: false

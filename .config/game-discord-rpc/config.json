@@ -1,0 +1,63 @@
+{
+  "poll_interval_seconds": 5,
+  "skip_when_rpc_bridge_active": true,
+  "fallback_application_id": "1442727160535056384",
+  "ignore_steam_appids": [
+    "228980",
+    "1070560",
+    "1391110",
+    "1628350",
+    "1493710",
+    "1887720",
+    "2180100",
+    "2348590",
+    "2805730",
+    "4183110"
+  ],
+  "ignore_processes": [
+    "scc.exe",
+    "bridge.exe",
+    "wineserver",
+    "wine64-preloader",
+    "wine-preloader",
+    "services.exe",
+    "winedevice.exe",
+    "plugplay.exe",
+    "svchost.exe",
+    "rpcss.exe",
+    "explorer.exe",
+    "conhost.exe",
+    "tabtip.exe",
+    "start.exe",
+    "rundll32.exe",
+    "msiexec.exe",
+    "regedit.exe",
+    "cmd.exe",
+    "crashhandler",
+    "crashpad",
+    "steamwebhelper",
+    "gamescope",
+    "reaper",
+    "bwrap",
+    "pressure-vessel"
+  ],
+  "custom_games": [
+    {
+      "match": "/games/totk/totk",
+      "name": "The Legend of Zelda: Tears of the Kingdom",
+      "application_id": "1442727160535056384",
+      "large_image": "https://upload.wikimedia.org/wikipedia/en/f/fb/The_Legend_of_Zelda_Tears_of_the_Kingdom_cover.jpg",
+      "large_text": "The Legend of Zelda: Tears of the Kingdom"
+    },
+    {
+      "match": "/games/papers please/",
+      "name": "Papers, Please",
+      "application_id": "406645580375392256"
+    },
+    {
+      "match": "/games/lucid-blocks/",
+      "name": "Lucid Blocks",
+      "application_id": "1484039012644814949"
+    }
+  ]
+}

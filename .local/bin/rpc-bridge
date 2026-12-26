@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /home/onicuto/.local/share/rpc-bridge/bridge.sh "$@"

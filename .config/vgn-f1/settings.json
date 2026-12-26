@@ -1,0 +1,13 @@
+{
+  "active_profile": 1,
+  "active_profiles_count": 4,
+  "polling_rate": 1000,
+  "profiles": {
+    "1": 700,
+    "2": 1600,
+    "3": 3200,
+    "4": 6400
+  },
+  "battery": 100,
+  "last_updated": 1792185633
+}

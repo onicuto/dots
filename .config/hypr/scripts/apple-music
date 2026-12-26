@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+# Start Discord RPC daemon in background if not already running
+if ! pgrep -x music-discord-rpc >/dev/null 2>&1; then
+    nohup "$HOME/.local/bin/music-discord-rpc" >/dev/null 2>&1 &
+    disown
+fi
+
+APP_ID="blgdilankhbcpipclgpdndahbehalgkh"
+CLASS_NAME="chrome-${APP_ID}-Default"
+
+# Check if Apple Music window is already open in Hyprland
+CLIENT=$(hyprctl clients -j | jq -r ".[] | select(.initialClass == \"${CLASS_NAME}\" or .class == \"${CLASS_NAME}\") | .address" | head -n1)
+
+if [ -n "$CLIENT" ]; then
+    ACTIVE=$(hyprctl activewindow -j | jq -r ".address // empty")
+    if [ "$ACTIVE" = "$CLIENT" ]; then
+        hyprctl dispatch 'hl.dsp.focus({ workspace = "previous" })'
+    else
+        hyprctl dispatch "hl.dsp.focus({ window = 'address:${CLIENT}' })"
+    fi
+else
+    # Launch Chromium PWA for Apple Music with GPU acceleration flags
+    exec /usr/bin/chromium \
+        --profile-directory=Default \
+        --app-id="${APP_ID}" \
+        --ozone-platform=wayland \
+        --enable-wayland-ime \
+        --ignore-gpu-blocklist \
+        --enable-gpu-rasterization \
+        --enable-zero-copy \
+        --enable-features=VaapiVideoDecodeLinuxGL,VaapiVideoDecoder,CanvasOopRasterization
+fi

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Prevent glibc malloc arena bloat (~2-3 GB savings in modded Minecraft on Linux)
+export MALLOC_ARENA_MAX=2
+if [[ -f /usr/lib/libjemalloc.so.2 ]]; then
+    export LD_PRELOAD="libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+
+# Enforce kernel cgroup v2 runaway protection above normal working set
+# (7.5 GiB Heap + ~2.5-3 GiB Metaspace/OpenGL/Embeddium = ~9.2-10 GiB normal peak).
+# Keeping MemoryHigh at 10500M avoids kernel socket/thread throttling freezes in-game
+# while still preventing runaway leaks or swap exhaustion.
+if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    exec systemd-run --user --scope -q \
+        -p MemoryHigh=10500M \
+        -p MemoryMax=11200M \
+        -p MemorySwapMax=1500M \
+        -- "$@"
+fi
+
+exec "$@"

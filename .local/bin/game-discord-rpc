@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""
+game-discord-rpc: Clean Discord game activity daemon for Linux.
+Detects custom games, Steam games (native & Proton), and PortProton/Wine games,
+resolves official Discord Application IDs & icons, ignores system/helper processes
+(like scc.exe, wine*, reaper, gamescope), and steps aside when rpc-bridge is active.
+"""
+
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+CONFIG_PATH = Path.home() / ".config" / "game-discord-rpc" / "config.json"
+CACHE_DIR = Path.home() / ".cache" / "game-discord-rpc"
+DETECTABLE_PATH = CACHE_DIR / "detectable.json"
+DETECTABLE_URL = "https://discord.com/api/v9/applications/detectable"
+CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+
+GENERIC_EXES = {
+    "game.exe",
+    "launcher.exe",
+    "start.exe",
+    "setup.exe",
+    "install.exe",
+    "uninstall.exe",
+    "updater.exe",
+    "crashreporter.exe",
+    "unitycrashhandler64.exe",
+    "unitycrashhandler32.exe",
+    "ue4prereqsetup_x64.exe",
+}
+
+running = True
+
+
+def log(msg: str) -> None:
+    print(f"[game-discord-rpc] {msg}", flush=True)
+
+
+def handle_signal(signum: int, _frame: Any) -> None:
+    global running
+    log(f"Received signal {signum}, shutting down...")
+    running = False
+
+
+class DiscordIPC:
+    def __init__(self) -> None:
+        self.sock: Optional[socket.socket] = None
+        self.client_id: Optional[str] = None
+        self.nonce = 0
+
+    @staticmethod
+    def find_socket() -> Optional[str]:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        search_dirs = [
+            runtime_dir,
+            os.path.join(runtime_dir, "app", "com.discordapp.Discord"),
+            "/tmp",
+        ]
+        for base in search_dirs:
+            for i in range(10):
+                candidate = os.path.join(base, f"discord-ipc-{i}")
+                if os.path.exists(candidate):
+                    return candidate
+        return None
+
+    def _send(self, op: int, payload: Dict[str, Any]) -> None:
+        assert self.sock is not None
+        data = json.dumps(payload).encode("utf-8")
+        self.sock.sendall(struct.pack("<II", op, len(data)) + data)
+
+    def _recv(self) -> Tuple[int, Dict[str, Any]]:
+        assert self.sock is not None
+        header = self._recv_exact(8)
+        op, length = struct.unpack("<II", header)
+        body = self._recv_exact(length)
+        return op, json.loads(body.decode("utf-8"))
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self.sock is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("Discord IPC socket closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def connect(self, client_id: str) -> bool:
+        if self.sock is not None and self.client_id == client_id:
+            return True
+        self.close()
+        sock_path = self.find_socket()
+        if not sock_path:
+            return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3.0)
+            s.connect(sock_path)
+            self.sock = s
+            self.client_id = client_id
+            self._send(0, {"v": 1, "client_id": client_id})
+            _, resp = self._recv()
+            if resp.get("evt") != "READY":
+                log(f"Unexpected handshake response: {resp}")
+                self.close()
+                return False
+            return True
+        except Exception as e:
+            log(f"Failed to connect to Discord IPC ({sock_path}): {e}")
+            self.close()
+            return False
+
+    def set_activity(self, activity: Dict[str, Any]) -> bool:
+        if self.sock is None:
+            return False
+        self.nonce += 1
+        try:
+            self._send(
+                1,
+                {
+                    "cmd": "SET_ACTIVITY",
+                    "args": {
+                        "pid": os.getpid(),
+                        "activity": activity,
+                    },
+                    "nonce": f"gdrpc-{self.nonce}",
+                },
+            )
+            _, resp = self._recv()
+            if resp.get("evt") == "ERROR":
+                log(f"SET_ACTIVITY error: {resp}")
+                return False
+            return True
+        except Exception as e:
+            log(f"IPC error during SET_ACTIVITY: {e}")
+            self.close()
+            return False
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+        self.sock = None
+        self.client_id = None
+
+
+class DetectableDB:
+    def __init__(self) -> None:
+        self.by_steam_id: Dict[str, Dict[str, Any]] = {}
+        self.by_name: Dict[str, Dict[str, Any]] = {}
+        self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.by_exe: Dict[str, Dict[str, Any]] = {}
+        self.load()
+
+    def _refresh_if_needed(self) -> None:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        need_fetch = not DETECTABLE_PATH.exists()
+        if not need_fetch:
+            age = time.time() - DETECTABLE_PATH.stat().st_mtime
+            if age > CACHE_MAX_AGE_SECONDS:
+                need_fetch = True
+        if need_fetch:
+            try:
+                req = urllib.request.Request(
+                    DETECTABLE_URL,
+                    headers={"User-Agent": "game-discord-rpc/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = resp.read()
+                tmp = DETECTABLE_PATH.with_suffix(".tmp")
+                tmp.write_bytes(data)
+                tmp.replace(DETECTABLE_PATH)
+                log("Updated Discord detectable games cache.")
+            except Exception as e:
+                log(f"Could not refresh detectable games cache: {e}")
+
+    def load(self) -> None:
+        self._refresh_if_needed()
+        if not DETECTABLE_PATH.exists():
+            return
+        try:
+            apps = json.loads(DETECTABLE_PATH.read_text(encoding="utf-8"))
+        except Exception as e:
+            log(f"Failed to parse detectable.json: {e}")
+            return
+
+        for app in apps:
+            app_id = str(app.get("id", ""))
+            name = app.get("name", "")
+            if not app_id or not name:
+                continue
+            self.by_id[app_id] = app
+            self.by_name[name.lower()] = app
+            for alias in app.get("aliases") or []:
+                self.by_name.setdefault(alias.lower(), app)
+            for sku in app.get("third_party_skus") or []:
+                if sku.get("distributor") == "steam" and sku.get("id"):
+                    self.by_steam_id[str(sku["id"])] = app
+            for exe in app.get("executables") or []:
+                if exe.get("is_launcher"):
+                    continue
+                exe_name = (exe.get("name") or "").lower().replace("\\", "/")
+                base = os.path.basename(exe_name)
+                if base and base not in GENERIC_EXES:
+                    self.by_exe.setdefault(base, app)
+        log(
+            f"Loaded {len(self.by_id)} Discord games "
+            f"({len(self.by_steam_id)} Steam mappings, {len(self.by_exe)} exe mappings)."
+        )
+
+    @staticmethod
+    def icon_url(app: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not app:
+            return None
+        icon_hash = app.get("icon_hash")
+        app_id = app.get("id")
+        if icon_hash and app_id:
+            return f"https://cdn.discordapp.com/app-icons/{app_id}/{icon_hash}.png?size=512"
+        return None
+
+
+def load_config() -> Dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return {}
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        log(f"Failed to read config {CONFIG_PATH}: {e}")
+        return {}
+
+
+def get_steam_library_paths() -> List[Path]:
+    paths: List[Path] = []
+    default_steam = Path.home() / ".local" / "share" / "Steam"
+    if (default_steam / "steamapps").is_dir():
+        paths.append(default_steam / "steamapps")
+    vdf = default_steam / "steamapps" / "libraryfolders.vdf"
+    if vdf.exists():
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="ignore")
+            for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+                lib = Path(match.group(1)) / "steamapps"
+                if lib.is_dir() and lib not in paths:
+                    paths.append(lib)
+        except Exception:
+            pass
+    return paths
+
+
+def get_steam_app_name(appid: str) -> Optional[str]:
+    for lib in get_steam_library_paths():
+        acf = lib / f"appmanifest_{appid}.acf"
+        if acf.exists():
+            try:
+                text = acf.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r'"name"\s+"([^"]+)"', text)
+                if m:
+                    return m.group(1)
+            except Exception:
+                pass
+    return None
+
+
+def scan_processes() -> List[Dict[str, Any]]:
+    procs: List[Dict[str, Any]] = []
+    my_uid = os.getuid()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        p = Path(entry.path)
+        try:
+            if p.stat().st_uid != my_uid:
+                continue
+            raw_cmd = (p / "cmdline").read_bytes()
+            if not raw_cmd:
+                continue
+            args = [a.decode("utf-8", errors="ignore") for a in raw_cmd.split(b"\x00") if a]
+            cmdline = " ".join(args)
+            try:
+                exe = os.readlink(p / "exe")
+            except OSError:
+                exe = ""
+            procs.append(
+                {
+                    "pid": pid,
+                    "args": args,
+                    "cmdline": cmdline,
+                    "exe": exe,
+                    "path": p,
+                }
+            )
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    return procs
+
+
+def read_proc_env_var(proc_path: Path, key: str) -> Optional[str]:
+    prefix = f"{key}=".encode("utf-8")
+    try:
+        raw = (proc_path / "environ").read_bytes()
+        for item in raw.split(b"\x00"):
+            if item.startswith(prefix):
+                return item[len(prefix) :].decode("utf-8", errors="ignore")
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        pass
+    return None
+
+
+def is_ignored_proc(cmdline_lower: str, exe_lower: str, ignore_list: List[str]) -> bool:
+    for item in ignore_list:
+        it = item.lower()
+        if it in os.path.basename(exe_lower) or it in cmdline_lower:
+            return True
+    return False
+
+
+def detect_game(
+    procs: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    db: DetectableDB,
+) -> Optional[Dict[str, Any]]:
+    ignore_procs = cfg.get("ignore_processes", [])
+    ignore_appids = {str(x) for x in cfg.get("ignore_steam_appids", [])}
+    fallback_id = str(cfg.get("fallback_application_id", "1442727160535056384"))
+    skip_on_bridge = bool(cfg.get("skip_when_rpc_bridge_active", True))
+
+    # Check if rpc-bridge (bridge.exe) is actively running for a Wine/Proton game
+    bridge_active = any(
+        "bridge.exe" in proc["cmdline"].lower() for proc in procs
+    )
+
+    # 1. Custom games (highest priority)
+    for custom in cfg.get("custom_games", []):
+        needle = str(custom.get("match", "")).lower()
+        if not needle:
+            continue
+        for proc in procs:
+            haystack = f"{proc['exe']} {proc['cmdline']}".lower()
+            if needle in haystack:
+                app_id = str(custom.get("application_id") or fallback_id)
+                app_info = db.by_id.get(app_id)
+                name = custom.get("name") or (app_info["name"] if app_info else "Game")
+                large_image = custom.get("large_image") or db.icon_url(app_info)
+                return {
+                    "key": f"custom:{needle}",
+                    "application_id": app_id,
+                    "name": name,
+                    "large_image": large_image,
+                    "large_text": custom.get("large_text") or name,
+                }
+
+    # 2. Steam games (native Linux & Proton via reaper AppId or SteamAppId env)
+    steam_appids: List[str] = []
+    for proc in procs:
+        m = re.search(r"SteamLaunch\s+AppId=(\d+)", proc["cmdline"])
+        if m:
+            aid = m.group(1)
+            if aid not in ignore_appids and aid not in steam_appids:
+                steam_appids.append(aid)
+
+    if not steam_appids:
+        for proc in procs:
+            if is_ignored_proc(proc["cmdline"].lower(), proc["exe"].lower(), ignore_procs):
+                continue
+            aid = read_proc_env_var(proc["path"], "SteamAppId")
+            if aid and aid.isdigit() and aid != "0" and aid not in ignore_appids:
+                if aid not in steam_appids:
+                    steam_appids.append(aid)
+
+    if steam_appids:
+        if skip_on_bridge and bridge_active:
+            return None
+        aid = steam_appids[0]
+        app_info = db.by_steam_id.get(aid)
+        steam_name = get_steam_app_name(aid)
+        if not app_info and steam_name:
+            app_info = db.by_name.get(steam_name.lower())
+        if app_info:
+            return {
+                "key": f"steam:{aid}",
+                "application_id": str(app_info["id"]),
+                "name": app_info["name"],
+                "large_image": db.icon_url(app_info),
+                "large_text": app_info["name"],
+            }
+        if steam_name:
+            return {
+                "key": f"steam:{aid}",
+                "application_id": fallback_id,
+                "name": steam_name,
+                "large_image": None,
+                "large_text": steam_name,
+            }
+
+    # 3. PortProton / standalone Wine .exe games
+    if not (skip_on_bridge and bridge_active):
+        for proc in procs:
+            cmd_l = proc["cmdline"].lower()
+            exe_l = proc["exe"].lower()
+            if "portproton" not in cmd_l and ".exe" not in cmd_l:
+                continue
+            if is_ignored_proc(cmd_l, exe_l, ignore_procs):
+                continue
+            for token in proc["args"]:
+                t_norm = token.replace("\\", "/")
+                if t_norm.lower().endswith(".exe"):
+                    base = os.path.basename(t_norm).lower()
+                    if base in GENERIC_EXES or any(ig.lower() == base for ig in ignore_procs):
+                        continue
+                    app_info = db.by_exe.get(base)
+                    if app_info:
+                        return {
+                            "key": f"exe:{base}",
+                            "application_id": str(app_info["id"]),
+                            "name": app_info["name"],
+                            "large_image": db.icon_url(app_info),
+                            "large_text": app_info["name"],
+                        }
+
+    return None
+
+
+def main() -> None:
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    db = DetectableDB()
+    ipc = DiscordIPC()
+
+    current_key: Optional[str] = None
+    session_start: int = 0
+    last_config_mtime: float = 0.0
+    cfg: Dict[str, Any] = load_config()
+    if CONFIG_PATH.exists():
+        last_config_mtime = CONFIG_PATH.stat().st_mtime
+
+    log("Started game-discord-rpc daemon.")
+
+    while running:
+        try:
+            if CONFIG_PATH.exists():
+                mtime = CONFIG_PATH.stat().st_mtime
+                if mtime != last_config_mtime:
+                    cfg = load_config()
+                    last_config_mtime = mtime
+                    log("Reloaded config.json.")
+
+            procs = scan_processes()
+            detected = detect_game(procs, cfg, db)
+
+            if detected is None:
+                if current_key is not None:
+                    log(f"Game closed ({current_key}), clearing Discord activity.")
+                    ipc.close()
+                    current_key = None
+            else:
+                key = detected["key"]
+                if key != current_key:
+                    session_start = int(time.time())
+                    current_key = key
+                    log(
+                        f"Detected game: {detected['name']} "
+                        f"(app_id={detected['application_id']}, key={key})"
+                    )
+                    ipc.close()
+
+                if ipc.connect(detected["application_id"]):
+                    activity: Dict[str, Any] = {
+                        "name": detected["name"],
+                        "type": 0,
+                        "timestamps": {"start": session_start},
+                    }
+                    if detected.get("large_image"):
+                        activity["assets"] = {
+                            "large_image": detected["large_image"],
+                            "large_text": detected.get("large_text") or detected["name"],
+                        }
+                    ipc.set_activity(activity)
+        except Exception as e:
+            log(f"Loop error: {e}")
+
+        interval = max(2, int(cfg.get("poll_interval_seconds", 5)))
+        for _ in range(interval * 2):
+            if not running:
+                break
+            time.sleep(0.5)
+
+    ipc.close()
+    log("Stopped cleanly.")
+
+
+if __name__ == "__main__":
+    main()

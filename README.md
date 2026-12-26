@@ -1,6 +1,6 @@
 # dotfiles
 
-Personal Linux dotfiles for an Bedrock Linux desktop built around Hyprland.
+Personal Linux dotfiles for an Arch Linux desktop built around Hyprland (managed with GNU Stow).
 
 ## Preview
 
@@ -14,11 +14,16 @@ Personal Linux dotfiles for an Bedrock Linux desktop built around Hyprland.
 - Shell: Fish
 - Terminal: Ghostty
 - Editor: Neovim
+- Audio: PipeWire + WirePlumber
 
 ## Layout
 
 ```text
 .
+├── .bashrc
+├── .bash_profile
+├── .gitconfig
+├── .gtkrc-2.0
 ├── .config
 │   ├── hypr
 │   ├── waybar
@@ -30,13 +35,30 @@ Personal Linux dotfiles for an Bedrock Linux desktop built around Hyprland.
 │   ├── cava
 │   ├── fastfetch
 │   ├── neofetch
-│   ├── gtk-3.0
-│   ├── gtk-4.0
-│   ├── qt5ct
-│   ├── qt6ct
+│   ├── gtk-2.0 / gtk-3.0 / gtk-4.0
+│   ├── qt5ct / qt6ct
 │   ├── nwg-look
-│   └── Thunar
-└── .icons
+│   ├── xsettingsd / xfce4
+│   ├── Thunar
+│   ├── htop
+│   ├── git
+│   ├── pipewire / wireplumber
+│   ├── OpenRGB
+│   ├── vgn-f1
+│   ├── Deskflow
+│   ├── game-discord-rpc / music-discord-rpc
+│   ├── systemd/user/game-discord-rpc.service
+│   └── gamemode.ini, chromium-flags.conf, mimeapps.list, user-dirs.dirs, ...
+├── .local/bin
+│   ├── game-discord-rpc
+│   ├── rpc-bridge
+│   ├── discord-phoenix
+│   ├── prism-memlimit
+│   └── deskflow-core.conf
+├── .icons
+└── packages
+    ├── native.txt
+    └── aur.txt
 ```
 
 ## Install
@@ -44,8 +66,15 @@ Personal Linux dotfiles for an Bedrock Linux desktop built around Hyprland.
 Clone the repo:
 
 ```bash
-git clone <your-repo-url> ~/.dotfiles
+git clone https://github.com/onicuto/dots.git ~/.dotfiles
 cd ~/.dotfiles
+```
+
+Restore packages on Arch Linux:
+
+```bash
+sudo pacman -S --needed - < packages/native.txt
+yay -S --needed - < packages/aur.txt
 ```
 
 Create symlinks for the configs you want:
